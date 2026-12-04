@@ -139,7 +139,7 @@ ensure_formulae() {
 			case "$short" in php@*|mysql@8.4|nginx|dnsmasq) echo "cannot continue without $short"; exit 1 ;; esac
 		fi
 	done
-	# The `php` formula (php@8.5 alias) must never hold the php symlink; php@8.4 is linked by ensure_php_linked.
+	# The `php` formula (the newest PHP, aliased php@8.6) must never hold the php symlink; php@8.4 is linked by ensure_php_linked.
 	brew unlink php > /dev/null 2>&1 || true
 	# mysql@8.4 is keg-only; wp db export/import want mysql/mysqldump on PATH.
 	brew link --force --overwrite mysql@8.4 > /dev/null 2>&1 || true
@@ -179,7 +179,11 @@ ensure_php_ini() {
 # php-fpm pool guards (php/zz-devstack-fpm.conf) for every installed version; restart the ones that run.
 ensure_fpm_pool() {
 	log "php-fpm pool drop-ins"
-	local v dst changed=()
+	local v dst st formula changed=()
+	# A PHP Homebrew put there by moving `php` on (8.6) has no Valet pool, and our drop-in alone names no user.
+	# shellcheck source=bin/lib.sh
+	while IFS= read -r v; do [ -n "$v" ] && { changed+=("$v"); ok "PHP $v: wrote Valet's pool (valet-fpm.conf), which nothing had set up"; }; done \
+		< <(source "$REPO_DIR/bin/lib.sh"; for v in "${PHP_VERSIONS[@]}"; do fpm_ensure_valet_pool "$v"; done)
 	# Installing or upgrading a PHP puts back Homebrew's [www] pool on port 9000, which blocks every other php-fpm.
 	# shellcheck source=bin/lib.sh
 	while IFS= read -r v; do [ -n "$v" ] && { changed+=("$v"); ok "disabled Homebrew's www pool (port 9000) for PHP $v"; }; done < <(source "$REPO_DIR/bin/lib.sh"; fpm_disable_www_pools)
@@ -192,10 +196,12 @@ ensure_fpm_pool() {
 	done
 	mkdir -p "$VALET_HOME/Log"
 	for v in $(printf '%s\n' "${changed[@]+"${changed[@]}"}" | sort -u); do
-		local formula="php@$v"; [ -d "$BREW_PREFIX/opt/$formula" ] || formula="php"
-		if sudo -n "$BREW_PREFIX/bin/brew" services list --json 2> /dev/null | jq -e --arg n "$formula" '.[] | select(.name == $n and .status == "started")' > /dev/null; then
-			"$REPO_DIR/bin/service" "php@$v" restart > /dev/null 2>&1 && ok "restarted php-fpm $v" || warn "could not restart php-fpm $v"
-		fi
+		formula="$(source "$REPO_DIR/bin/lib.sh"; php_formula "php@$v")"   # php@8.6 is the `php` formula
+		st="$(sudo -n "$BREW_PREFIX/bin/brew" services list --json 2> /dev/null | jq -r --arg n "$formula" 'map(select(.name == $n)) | first | .status // "none"' 2> /dev/null || echo none)"
+		# started, or loaded and dying at every start (error) because of the pool this just fixed
+		case "$st" in started|error*)
+			"$REPO_DIR/bin/service" "php@$v" restart > /dev/null 2>&1 && ok "restarted php-fpm $v" || warn "could not restart php-fpm $v" ;;
+		esac
 	done
 }
 

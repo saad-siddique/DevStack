@@ -48,12 +48,12 @@ Stack
   devstack status [--json]                      services, PHP versions, sites, ports, MySQL, mail
   devstack doctor [--fix] [--json]              check everything; --fix starts stopped services and re-runs bootstrap for gaps
   devstack restart [--json]                     restart the whole stack in order (brings back what sites need), then check a site answers
-  devstack restart <site> [--cache] [--json]    reset one site only: kill the PHP workers serving it (the pool respawns them), --cache also flushes its object cache
+  devstack restart <site> [--cache] [--json]    reset one site only: kill the PHP workers serving it (the pool forks fresh ones on the next request), --cache also flushes its object cache
   devstack uninstall --yes [--purge]            remove DevStack from this Mac (sites, databases and backups stay)
   devstack watchdog                             restart nginx/dnsmasq if launchd lost them (runs every 5 min by itself)
   devstack service <name> start|stop|restart    nginx dnsmasq mysql@8.4 mailpit redis memcached php@X.Y
   devstack xdebug on|off|status [--php 8.4]     trigger mode, port 9003
-  devstack php-repair <X.Y>                     reinstall PHP X.Y and its extensions when some fail to load
+  devstack php-repair <X.Y> [--dry-run]         make PHP X.Y serve its sites: install php@X.Y, Valet pool, extensions
   devstack logs [list|<source>|wp <site>|crashes|clear ...]
   devstack logs-prune                           rotate now (LaunchAgent does it daily)
 

@@ -42,22 +42,40 @@ default_sock="$(readlink "$VALET_HOME/valet.sock" 2> /dev/null || true)"
 # (readlink already tolerant)
 [ -n "$default_sock" ] && add ok "default php" "valet.sock -> $(basename "$default_sock")" || add fail "default php" "no ~/.config/valet/valet.sock" "valet use ${DEFAULT_PHP} --force"
 for d in "$BREW_PREFIX"/etc/php/*/; do
-	v="$(basename "$d")"; formula="$(php_formula "php@$v")"
+	v="$(basename "$d")"; formula="$(php_formula "php@$v")"; bin="$(php_bin "php@$v")"
 	used="$(/usr/bin/grep -l "valet${v/./}.sock" "$VALET_HOME"/Nginx/* 2> /dev/null | wc -l | tr -d ' ' || true)"
 	[ "valet${v/./}.sock" = "$(basename "$default_sock")" ] && used="default"
 	st="$(svc_status "$formula")"
+	# etc/php/<v> outlives its formula: when Homebrew moves `php` on (8.5 -> 8.6) the older version's sites keep pointing
+	# at its socket and nothing serves it. php-repair installs the versioned formula php@<v>.
+	if [ ! -x "$bin" ]; then
+		newest="$(php_newest_version)"
+		if [ "0" != "$used" ]; then add fail "php $v" "$([ default = "$used" ] && echo "the default PHP" || echo "$used site(s) use it") but PHP $v is not installed$([ -n "$newest" ] && echo " (Homebrew's php formula is PHP $newest now)"): those sites answer 502" "devstack php-repair $v (installs php@$v)" "$REPO_DIR/bin/php-repair $v"
+		else add ok "php $v" "not installed, no sites (etc/php/$v left behind)"; fi
+		continue
+	fi
+	# Valet writes valet-fpm.conf (user, socket) only on `valet use` / `valet isolate`; without it the [valet] section
+	# from zz-devstack.conf names no user and php-fpm, run as root, refuses to start. A version no site uses and launchd
+	# does not run is fine: isolating a site onto it writes the file.
+	if [ -f "$d/php-fpm.d/zz-devstack.conf" ] && [ ! -f "$d/php-fpm.d/valet-fpm.conf" ] && { [ "0" != "$used" ] || [ "none" != "$st" ]; }; then
+		add fail "php $v pool" "no Valet pool (php-fpm.d/valet-fpm.conf): php-fpm $v cannot start as root ('user' directive has not been specified), status $st" "devstack php-repair $v" "$REPO_DIR/bin/php-repair $v"
+	fi
 	if [ "0" != "$used" ] && [ "started" != "$st" ]; then add fail "php-fpm $v" "sites use it ($used) but php-fpm is $st" "devstack service php@$v start" "$(auto_svc "php@$v")"
 	elif [ "started" = "$st" ] && [ ! -S "$VALET_HOME/valet${v/./}.sock" ]; then add fail "php-fpm $v" "running but no socket valet${v/./}.sock" "devstack service php@$v restart; devstack logs php-fpm"
 	elif [ "started" = "$st" ]; then add ok "php-fpm $v" "running, $([ default = "$used" ] && echo default || echo "$used isolated sites")"
-	else add ok "php-fpm $v" "off (no sites)"; fi
-	broken="$(php_broken_ext "$BREW_PREFIX/opt/$formula/bin/php" | paste -sd' ' -)"
+	else add ok "php-fpm $v" "$([ none = "$st" ] && echo off || echo "$st") (no sites)"; fi
+	broken="$(php_broken_ext "$bin" | paste -sd' ' -)"
 	[ -z "$broken" ] || add fail "php $v extensions" "$broken fail to load (built against another PHP $v build)" "devstack php-repair $v" "$REPO_DIR/bin/php-repair $v"
 	[ -f "$d/conf.d/zz-uo-dev.ini" ] || add warn "php $v ini" "zz-uo-dev.ini drop-in missing" "./bootstrap.sh" "$(auto_boot)"
-	[ -f "$d/php-fpm.d/zz-devstack.conf" ] || add warn "php $v pool" "pool guard drop-in missing (5 workers, no request timeout)" "./bootstrap.sh" "$(auto_boot)"
+	if [ ! -f "$d/php-fpm.d/zz-devstack.conf" ]; then add warn "php $v pool" "pool guard drop-in missing (5 workers, no request timeout)" "./bootstrap.sh" "$(auto_boot)"
+	elif ! sed "s#__VALET_HOME__#$VALET_HOME#" "$REPO_DIR/php/zz-devstack-fpm.conf" | cmp -s - "$d/php-fpm.d/zz-devstack.conf"; then
+		stale_pools="${stale_pools:-}${stale_pools:+ }$v"
+	fi
 	if [ -f "$d/php-fpm.d/www.conf" ] && [ -f "$d/php-fpm.d/valet-fpm.conf" ]; then
 		add fail "php $v www pool" "Homebrew put back www.conf ([www] on 127.0.0.1:9000): only one PHP version can start" "devstack restart" "$REPO_DIR/bin/stack-restart"
 	fi
 done
+[ -z "${stale_pools:-}" ] || add warn "php pools" "pool drop-in older than php/zz-devstack-fpm.conf for PHP $stale_pools (idle workers may hold memory)" "./bootstrap.sh" "$(auto_boot)"
 n_max="$(cat "$BREW_PREFIX"/var/log/php-fpm.log "$VALET_HOME"/Log/php-fpm.log 2> /dev/null | grep -c 'max_children' || true)"
 [ "${n_max:-0}" -gt 0 ] && add warn "php-fpm workers" "pool hit pm.max_children $n_max time(s) in the current logs" "raise pm.max_children in php/zz-devstack-fpm.conf, ./bootstrap.sh"
 
@@ -73,7 +91,9 @@ if "$BREW_PREFIX/opt/mysql@8.4/bin/mysqladmin" -uroot ping > /dev/null 2>&1; the
 	w="$(mysql_new -N -e "SELECT t.f, t.b, u.v, a.undo_b, a.dict_b, a.tbl_b FROM (SELECT REPLACE(FILE_NAME, @@datadir, '') f, SUM_NUMBER_OF_BYTES_WRITE b FROM performance_schema.file_summary_by_instance WHERE EVENT_NAME = 'wait/io/file/innodb/innodb_data_file' AND FILE_NAME LIKE '%.ibd' AND REPLACE(FILE_NAME, @@datadir, '') LIKE '%/%' ORDER BY b DESC LIMIT 1) t, (SELECT VARIABLE_VALUE v FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Uptime') u, (SELECT SUM(IF(FILE_NAME LIKE '%/undo\_%', SUM_NUMBER_OF_BYTES_WRITE, 0)) undo_b, SUM(IF(FILE_NAME LIKE '%/mysql.ibd', SUM_NUMBER_OF_BYTES_WRITE, 0)) dict_b, SUM(IF(FILE_NAME LIKE '%.ibd' AND FILE_NAME NOT LIKE '%/mysql.ibd', SUM_NUMBER_OF_BYTES_WRITE, 0)) tbl_b FROM performance_schema.file_summary_by_instance WHERE EVENT_NAME = 'wait/io/file/innodb/innodb_data_file') a" 2> /dev/null || true)"
 	tf=""; tb=0; tu=0; tundo=0; tdict=0; ttbl=0; IFS=$'\t' read -r tf tb tu tundo tdict ttbl <<<"$w" || true
 	size() { awk -v b="${1:-0}" 'BEGIN { if (b >= 1073741824) printf "%.1f GB", b / 1073741824; else printf "%d MB", b / 1048576 }'; }
-	if [ -n "$tf" ] && [ "${tu:-0}" -ge 3600 ] && [ "${tb:-0}" -ge $((2 * 1024 * 1024 * 1024)) ] && [ $((tb / tu / 1024)) -ge "${MYSQL_WRITE_KBS:-256}" ]; then
+	if [ "0" = "$(mysql_new -N -e 'SELECT @@performance_schema' 2> /dev/null || true)" ]; then
+		add ok "mysql writes" "not measured: performance_schema is off (mysql/zz-devstack.cnf, saves memory); devstack logs crashes still lists disk-write reports"
+	elif [ -n "$tf" ] && [ "${tu:-0}" -ge 3600 ] && [ "${tb:-0}" -ge $((2 * 1024 * 1024 * 1024)) ] && [ $((tb / tu / 1024)) -ge "${MYSQL_WRITE_KBS:-256}" ]; then
 		add warn "mysql writes" "$tf took $(size "$tb") of writes in the $((tu / 3600)) h since MySQL started ($((tb / tu / 1024)) KB/s average): something keeps rewriting it" "database '${tf%%/*}' belongs to one site; find the plugin or cron job rewriting ${tf#*/} (devstack wp <site> cron event list; devstack logs mysql)"
 	elif [ -n "$tf" ]; then
 		up="$((tu / 3600)) h"; [ "$tu" -ge 3600 ] || up="$((tu / 60)) min"

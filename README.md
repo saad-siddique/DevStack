@@ -95,7 +95,8 @@ In order, it:
    redis/imagick/memcached/xdebug for every PHP version.
 2. Links `php@8.4` as the command-line `php`, copies `php/zz-uo-dev.ini` into every `/opt/homebrew/etc/php/<v>/conf.d/`
    (512 MB memory, 1 GB uploads, `display_errors` on, `sendmail_path` → Mailpit, Xdebug trigger mode on port 9003)
-   and the php-fpm pool guard `php/zz-devstack-fpm.conf` into every `php-fpm.d/`, and switches Xdebug off by default.
+   and the php-fpm pool guard `php/zz-devstack-fpm.conf` into every `php-fpm.d/` (plus Valet's own pool file where a
+   version has none yet), and switches Xdebug off by default.
 3. Installs Laravel Valet through Composer, runs `valet install` (nginx, dnsmasq, `/etc/resolver/test`) and
    `valet trust`. Patches Valet's nginx stubs to listen on `[::1]` too and to accept `php@8.6`.
 4. Starts mysql@8.4, mailpit, redis and memcached as `brew services`, so they come back after a reboot, and installs
@@ -185,7 +186,7 @@ The icon gains an exclamation badge when a core service is down or launchd repor
 | Change a site's PHP version | ⋯ → PHP version → pick one. Writes `.valetrc`, isolates the site, starts that php-fpm. |
 | Open a site in your editor or terminal | ⋯ → Open in VS Code / Cursor / PhpStorm / Terminal (whatever is installed). |
 | Check the whole stack | ⋯ → Run doctor. Every check with its fix, in the task window. |
-| Unstick one site | Site ⋯ → Restart site. Kills the PHP workers that are serving that site right now (a hung request or a runaway loop) and the pool respawns them in a second; other sites keep their workers. Does not apply a changed PHP setting: that is the PHP tab's restart, which affects every site on that version. |
+| Unstick one site | Site ⋯ → Restart site. Kills the PHP workers that are serving that site right now (a hung request or a runaway loop) and the pool forks fresh ones on the next request; other sites keep their workers. Does not apply a changed PHP setting: that is the PHP tab's restart, which affects every site on that version. |
 | Restart the whole stack | ⋯ menu → Restart stack, or the button on the "stack is down" notice. Restarts every service in order (what sites need is started even when stopped or failing; a service you switched off stays off), then checks that a site answers. |
 | See what went wrong | Every long task streams its log into the task window; *Copy log* copies it. Stack logs are on the dashboard's Logs tab. |
 
@@ -248,7 +249,7 @@ devstack cache myplugin redis|memcached|off      # persistent object cache for o
 devstack backup myplugin --db-only --label "x"   # database save point; devstack restore myplugin --db-only rolls back to the newest
 devstack doctor --fix                            # start what is stopped, re-run bootstrap for gaps, check again
 devstack restart                                 # the whole stack, in order: brings back what sites need, then checks a site answers
-devstack restart myplugin [--cache]              # one site only: kills the PHP workers serving it (the pool respawns them); --cache also flushes its object cache
+devstack restart myplugin [--cache]              # one site only: kills the PHP workers serving it (fresh ones on the next request); --cache also flushes its object cache
 devstack uninstall --yes [--purge]               # remove DevStack (sites, databases, backups stay)
 devstack restore myplugin [--replace]            # bring it back exactly as it was (same URL, PHP, database, logins)
 devstack clone myplugin myplugin-copy            # a copy under a new name: own database, URLs rewritten
@@ -259,7 +260,8 @@ devstack doctor                                  # check everything (DNS, nginx,
 devstack open myplugin | dashboard | phpmyadmin | mailpit
 devstack xdebug on --php 8.4                     # trigger mode, port 9003; XDEBUG_TRIGGER=1 or a browser helper starts a session
 devstack service mailpit restart                 # nginx dnsmasq mysql@8.4 mailpit redis memcached php@<any installed>
-devstack php-repair 8.6                          # reinstall PHP 8.6 + its extensions when some fail to load
+devstack php-repair 8.5                          # make PHP 8.5 serve its sites: install php@8.5 if Homebrew's php moved on,
+                                                 # write a missing Valet pool, reinstall extensions that fail to load (--dry-run)
 devstack status | jq .                           # what the dashboard and the app read
 devstack logs list                               # every stack log with size: nginx php php-fpm mysql redis mailpit, wp <site>
 devstack logs php -n 100                         # tail one; `devstack logs crashes` lists macOS crash reports for stack processes
@@ -321,7 +323,7 @@ sites with its built-in drivers.
 - A site has no php-fpm process of its own: every site on a PHP version shares that version's pool (one socket per version).
   `devstack restart <site>` therefore resets the *workers serving that site*: a PHP worker sits in the folder of the script
   it runs and goes back to php-fpm's own folder when the request ends, so a worker whose working directory is inside the
-  site is stuck on it. Those get SIGTERM (SIGKILL after 3 s), the pool's master respawns them, and the other sites keep
+  site is stuck on it. Those get SIGTERM (SIGKILL after 3 s), the pool forks fresh ones on the next request, and the other sites keep
   their workers. An idle site has nothing to reset and the command says so. A changed `php.ini` setting or extension
   needs the version's whole php-fpm restarted instead (`devstack service php@X.Y restart`).
 - php-fpm runs only for the default version and for versions some site isolates. Stop an idle one with
@@ -524,16 +526,24 @@ What keeps a bad plugin, a stuck request or a forgotten service from ruining the
   nginx and dnsmasq have no such flag, so a LaunchAgent, `com.devstack.watchdog`, runs `devstack watchdog` every
   five minutes: when launchd still has one of them loaded but no process is running, it restarts it, logs it
   (`devstack logs watchdog`) and the app notifies. A service you stopped on purpose is unloaded and left alone.
-- **php-fpm pool guard** (`php/zz-devstack-fpm.conf`, installed for every version): 20 workers instead of Valet's 5
-  (wp-admin fires several requests at once and the pool hit its ceiling on day one), workers recycled every 500
-  requests, a request killed after 300 s, and anything slower than 15 s written with a stack trace to
-  `~/.config/valet/Log/php-fpm-slow.log` (`devstack logs slow`).
+- **php-fpm pool guard** (`php/zz-devstack-fpm.conf`, installed for every version): up to 20 workers instead of
+  Valet's 5 (wp-admin fires several requests at once and the pool hit its ceiling on day one), a request killed after
+  300 s, and anything slower than 15 s written with a stack trace to `~/.config/valet/Log/php-fpm-slow.log`
+  (`devstack logs slow`). Workers exist only while a version has work (`pm = ondemand`): one is forked per request
+  burst and exits after 10 s idle, and a busy pool recycles each worker after 200 requests. A PHP worker keeps the
+  memory of the largest request it served until it exits; under Valet's `dynamic` every running version kept 2–6
+  workers for days (on 4 Dec 2026 PHP 8.3, with no site left on it, held 820 MB in six 4-day-old workers). The fork
+  costs about a millisecond and OPcache lives in the master, so nothing recompiles.
 - **MySQL** (`mysql/zz-devstack.cnf`): binary logging off (it had grown to 7 GB in a day and earned mysqld a
-  macOS "disk writes" report), `innodb_flush_log_at_trx_commit = 2`, a 512 MB buffer pool, a 2 GB redo log (hot
-  pages coalesce instead of being flushed every 100 MB of redo: 17% fewer bytes written under a test-suite-shaped
-  load, 2 GB of disk), 256 MB packets for big imports. Bootstrap installs it and deletes the stale binary logs once
-  MySQL runs without them. The redo log is about three quarters of what a test suite writes and no setting lowers
-  it, so a long suite still earns a report; `devstack doctor` says where the writes went.
+  macOS "disk writes" report), `innodb_flush_log_at_trx_commit = 2`, a 256 MB buffer pool and `performance_schema`
+  off (mysqld went from 1.2 GB to 367 MB on a Mac that also runs a local LLM; the buffer pool was 512 MB for import
+  speed, so an import whose working set passes 256 MB now reads more from disk: raise it in the file for a bulk
+  import), a 2 GB redo log (hot pages coalesce instead of being flushed every 100 MB of redo: 17% fewer bytes written
+  under a test-suite-shaped load, 2 GB of disk), 256 MB packets for big imports. Bootstrap installs it and deletes
+  the stale binary logs once MySQL runs without them. The redo log is about three quarters of what a test suite
+  writes and no setting lowers it, so a long suite still earns a report. With `performance_schema` off,
+  `performance_schema.processlist` is empty: `cleanup` and `mysql-compact` read connections through
+  `mysql_processlist` (`bin/lib.sh`), which falls back to `information_schema.PROCESSLIST`.
 - **Runaway watch** in the app: process CPU and memory are sampled every 3 s while the panel is open and once a
   minute while closed; a service above 120% CPU for 90 s or over 3 GB gets a line with a Restart button and a
   notification.
@@ -543,17 +553,18 @@ What keeps a bad plugin, a stuck request or a forgotten service from ruining the
   does routinely behind a PHPUnit suite (each test rolls back, and `TRUNCATE` recreates the table file). Reports
   under 256 KB/s stay in `devstack logs crashes`, marked routine, and raise no notice. A report above
   that is either a long suite (a mini filed 137 GB in 13 h, 2.9 MB/s, mostly undo and dictionary writes) or one
-  table rewritten in a loop. `devstack doctor` tells them apart from the bytes written since MySQL started
-  (`performance_schema`): undo, dictionary and tables, and a warning naming the table when one table alone takes
-  over 256 KB/s.
+  table rewritten in a loop. While `performance_schema` is on, `devstack doctor` tells them apart from the bytes
+  written since MySQL started: undo, dictionary and tables, and a warning naming the table when one table alone takes
+  over 256 KB/s. `mysql/zz-devstack.cnf` turns it off to save memory; turn it back on there to investigate.
 - **Homebrew's `www` pool**: every `brew upgrade` or `reinstall` of a PHP puts back `php-fpm.d/www.conf`, a pool on
   `127.0.0.1:9000`. The first php-fpm to start takes the port and every other version dies at startup, so all their
   sites answer 502. `fpm_disable_www_pools` in `bin/lib.sh` renames it to `www.conf-backup`, as Valet does, wherever
   Valet owns the pools: `stack-upgrade`, `php-repair`, `bootstrap`, `devstack service php@…` and `devstack restart`
   run it before they start PHP, and the watchdog runs it every five minutes for upgrades made by hand.
 - **`devstack doctor`**: DNS resolver and dnsmasq, nginx and its config, ports 80/443 and which program holds them (by
-  path, so LocalWP's router nginx is caught), php-fpm per version against the sites that need it, Homebrew's `www`
-  pool, PHP extensions that fail to load, MySQL (and the table file it has written the most), Mailpit, Redis, Memcached, launchd errors, certificate expiry (Valet signs sites for a year),
+  path, so LocalWP's router nginx is caught), php-fpm per version against the sites that need it, a PHP version sites
+  use that Homebrew no longer has (its `php` formula moved on), a missing Valet pool, pool drop-ins older than the
+  repo's, Homebrew's `www` pool, PHP extensions that fail to load, MySQL (and the table file it has written the most), Mailpit, Redis, Memcached, launchd errors, certificate expiry (Valet signs sites for a year),
   sudoers trust, the devstack link, the four LaunchAgents, free disk, old root-owned PHP builds Homebrew cannot clean,
   backup size, the stray wp-config trap, recent reports. Every finding comes with the command that fixes it. Exit 1
   when something is red.
@@ -581,7 +592,8 @@ sidebar (with the same count). Both show one table:
 
 If you would rather not wait, tick **Apply patch releases automatically at 03:30** on the Upgrades section or page. From then on the 03:30 run applies patch releases unattended, restarts the services that changed, and
 reports what it did the next morning. Minor and major releases are never applied unattended; they can change
-behaviour, and a `php` formula jump would move PHP 8.5 out from under sites. From the terminal:
+behaviour, and a `php` formula jump moves the older PHP out from under its sites (8.5 → 8.6 did on 4 Dec 2026;
+`stack-upgrade` then runs `php-repair`, which installs the versioned `php@8.5`). From the terminal:
 
 ```bash
 devstack upgrade --check            # brew update + report (what the nightly run does by default)
@@ -589,7 +601,7 @@ devstack upgrade --auto             # apply patch releases now, restart what cha
 devstack upgrade --all              # apply everything outdated, restart what changed
 devstack upgrade --set-auto patch   # let the nightly run apply patch releases (off | patch | all)
 devstack logs upgrade               # what the nightly run did
-devstack php-repair 8.6             # reinstall PHP 8.6 + its extensions when some fail to load
+devstack php-repair 8.6             # PHP 8.6 not serving: missing formula, missing Valet pool, broken extensions
 ```
 
 **This repo (scripts, dashboard, app).** See below.
@@ -709,10 +721,17 @@ docs/                 migrating-from-mamp.md, screenshots (docs/img); docs/priva
   fixed chunk first.
 - Xdebug from `shivammathur/extensions` ships as `conf.d/20-xdebug.ini`; off = renamed to `.off`. Bootstrap turns it off
   the first time it sees it, then `bin/php-xdebug` owns the state.
-- Homebrew's newest PHP is the `php` formula, only *aliased* `php@8.5` (service name `php`). Current Homebrew still
-  links `opt/php@8.5`, but into `Cellar/php/`, so "is there an `opt/php@X.Y`" does not tell the formula: `php_formula`
+- Homebrew's newest PHP is the `php` formula, only *aliased* `php@X.Y` (service name `php`). Current Homebrew still
+  links `opt/php@X.Y`, but into `Cellar/php/`, so "is there an `opt/php@X.Y`" does not tell the formula: `php_formula`
   in `bin/lib.sh` resolves the link, and every script that needs the formula or service name uses it. `php_bin` maps
-  the binary; the Brewfile pins `link: false` so it never steals the `php` symlink.
+  the binary. On 4 Dec 2026 `php` moved from 8.5 to 8.6: the 8.5 alias link went, `php@8.5` became a versioned
+  keg-only formula nobody had installed, and the three sites isolated on 8.5 answered 502. `php_formula` now answers
+  `php` for a missing version only when `php` carries it, so `php-repair 8.5` installs `php@8.5`.
+- Valet writes a version's `valet-fpm.conf` (user, socket) only on `valet use` or `valet isolate`. The 8.6 that
+  Homebrew's move brought had only `www.conf` and our `zz-devstack.conf`, whose `[valet]` section alone names no
+  user, so php-fpm, run as root, refused to start ("[pool valet] 'user' directive has not been specified") and launchd
+  retried it every ten seconds. `fpm_ensure_valet_pool` writes the file from Valet's own stub; bootstrap, `php-repair`
+  and `stack-upgrade` run it.
 - Valet 4.12.0 knows PHP versions up to 8.5. Bootstrap appends newer tap builds (8.6) to its `SUPPORTED_PHP_VERSIONS`
   so `valet isolate php@8.6` works; re-applied after every `composer global update`.
 - The Redis *cask* cannot be managed by `brew services`; use the `redis` formula. A `redis.conf` with `daemonize yes`

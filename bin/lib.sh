@@ -96,13 +96,42 @@ is_protected() { awk -F'\t' -v h="$1" '$0 !~ /^#/ && $1 == h && $5 == "yes" { f=
 # site_php <path> : the PHP formula a linked site runs on (.valetrc written by site_finalize, else the default).
 site_php() { local p; p="$(sed -n 's/^php=//p' "$1/.valetrc" 2> /dev/null | head -1)"; printf '%s' "${p:-$DEFAULT_PHP}"; }
 
-# php_formula php@8.5 -> php : the Homebrew formula (and brew services name) behind php@X.Y. The newest PHP is the
+# php_newest_version : X.Y of Homebrew's `php` formula (opt/php -> ../Cellar/php/8.6.0); empty when it is not installed.
+php_newest_version() { { readlink "$BREW_PREFIX/opt/php" 2> /dev/null || true; } | sed -nE 's#.*/Cellar/php/([0-9]+\.[0-9]+).*#\1#p'; }
+
+# php_formula php@8.6 -> php : the Homebrew formula (and brew services name) behind php@X.Y. The newest PHP is the
 # `php` formula; Homebrew still links opt/php@X.Y for that alias, but into Cellar/php/, so a bare -d test is not enough.
+# A version that is not installed is `php` only while `php` carries it. Once Homebrew moves `php` on (8.5 -> 8.6 on
+# 4 Dec 2026) the older version is the versioned formula php@8.5, which is the one to install and to start.
 php_formula() {
 	case "$(readlink "$BREW_PREFIX/opt/$1" 2> /dev/null || true)" in
-		*/Cellar/php/*) echo php ;;
-		*) if [ -d "$BREW_PREFIX/opt/$1" ]; then echo "$1"; else echo php; fi ;;
+		*/Cellar/php/*) echo php; return ;;
 	esac
+	if [ -d "$BREW_PREFIX/opt/$1" ]; then echo "$1"; return; fi
+	if [ "php@$(php_newest_version)" = "$1" ]; then echo php; else echo "$1"; fi
+}
+
+# fpm_ensure_valet_pool <X.Y> : give PHP X.Y the [valet] pool Valet writes (php-fpm.d/valet-fpm.conf: user, socket
+# valetXY.sock) when it has none, and print X.Y when it wrote one. Valet writes that file only on `valet use` and
+# `valet isolate`, so a version Homebrew put there by moving `php` on (8.6) has only www.conf and our zz-devstack.conf,
+# whose [valet] section alone names no user: php-fpm, which Valet runs as root, then refuses to start ("[pool valet]
+# 'user' directive has not been specified when running as a root"), and launchd retries it every ten seconds.
+# Rendered from Valet's own stub with Valet's substitutions (PhpFpm::createConfigurationFiles), plus conf.d/error_log.ini
+# when missing; www.conf is renamed away as Valet does. DRY=1 only says what it would write.
+fpm_ensure_valet_pool() {
+	local v="$1" d="$BREW_PREFIX/etc/php/$1" stubs="${VALET_STUBS:-$HOME/.composer/vendor/laravel/valet/cli/stubs}" user="${USER:-$(id -un)}"
+	[ -d "$d/php-fpm.d" ] || return 0
+	[ -f "$d/php-fpm.d/valet-fpm.conf" ] && return 0
+	[ -f "$stubs/etc-phpfpm-valet.conf" ] || { log "warning: Valet's pool stub $stubs/etc-phpfpm-valet.conf is missing; run: valet isolate php@$v --site=<a site>"; return 0; }
+	if [ "1" = "$DRY" ]; then log "DRY: write $d/php-fpm.d/valet-fpm.conf (socket valet${v/./}.sock)"; echo "$v"; return 0; fi
+	sed -e "s#VALET_USER#$user#g" -e "s#VALET_HOME_PATH#$VALET_HOME#g" -e "s#valet\\.sock#valet${v/./}.sock#g" \
+		"$stubs/etc-phpfpm-valet.conf" > "$d/php-fpm.d/valet-fpm.conf"
+	if [ -d "$d/conf.d" ] && [ ! -f "$d/conf.d/error_log.ini" ] && [ -f "$stubs/etc-phpfpm-error_log.ini" ]; then
+		sed -e "s#VALET_USER#$user#g" -e "s#VALET_HOME_PATH#$VALET_HOME#g" "$stubs/etc-phpfpm-error_log.ini" > "$d/conf.d/error_log.ini"
+	fi
+	mkdir -p "$VALET_HOME/Log"
+	[ ! -f "$d/php-fpm.d/www.conf" ] || mv -f "$d/php-fpm.d/www.conf" "$d/php-fpm.d/www.conf-backup"
+	echo "$v"
 }
 
 # php_bin php@7.4 -> /opt/homebrew/opt/php@7.4/bin/php
@@ -155,6 +184,13 @@ wp_exec() {
 # MYSQL_SOCK points the client at another server (the test suite's throwaway mysqld); unset = the real one.
 mysql_new()     { "$BREW_PREFIX/opt/mysql@8.4/bin/mysql" -uroot ${MYSQL_SOCK:+-S "$MYSQL_SOCK"} "$@"; }
 mysql_datadir() { mysql_new -N -e 'SELECT @@datadir'; }   # trailing slash included
+# mysql_processlist : the processlist table that sees every connection. performance_schema.processlist is empty while
+# performance_schema is off (mysql/zz-devstack.cnf turns it off to save memory), which would make cleanup's "in use"
+# lock and mysql-compact's "other clients" check see nobody; information_schema.PROCESSLIST (deprecated) always works.
+mysql_processlist() {
+	if [ "1" = "$(mysql_new -N -e 'SELECT @@performance_schema' 2> /dev/null || true)" ]; then echo performance_schema.processlist
+	else echo information_schema.PROCESSLIST; fi
+}
 mysqldump_new() { "$BREW_PREFIX/opt/mysql@8.4/bin/mysqldump" -uroot ${MYSQL_SOCK:+-S "$MYSQL_SOCK"} "$@"; }
 mysql_old()     { "$MAMP_MYSQL_BIN/mysql" "${MAMP_MYSQL_ARGS[@]}" "$@" 2> >(grep -v 'Using a password' >&2); }
 mysqldump_old() { "$MAMP_MYSQL_BIN/mysqldump" "${MAMP_MYSQL_ARGS[@]}" "$@" 2> >(grep -v 'Using a password' >&2); }

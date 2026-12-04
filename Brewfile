@@ -15,7 +15,7 @@ brew "shivammathur/php/php@8.1"
 brew "php@8.2"
 brew "php@8.3"
 brew "php@8.4", link: true            # keg-only; Valet needs /opt/homebrew/bin/php -> php@8.4
-brew "php@8.5", link: false           # alias of the `php` formula (not keg-only): never let it steal the php symlink
+brew "php@8.5", link: false           # versioned keg-only formula since Homebrew's `php` moved to 8.6 (4 Dec 2026)
 brew "shivammathur/php/php@8.6"
 
 brew "mysql@8.4"

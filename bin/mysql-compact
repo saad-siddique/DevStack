@@ -101,7 +101,7 @@ counts_json() {
 step_preflight() {
 	local others="" data need free dd stamp i
 	for i in 1 2 3; do   # the dashboard's own status polling connects briefly, so look three times
-		others="$(mysql_new -N -e "SELECT COUNT(*) FROM performance_schema.processlist WHERE ID <> CONNECTION_ID() AND COMMAND <> 'Daemon' AND USER IS NOT NULL")"
+		others="$(mysql_new -N -e "SELECT COUNT(*) FROM $(mysql_processlist) WHERE ID <> CONNECTION_ID() AND COMMAND <> 'Daemon' AND USER IS NOT NULL")"
 		if [ "0" = "$others" ]; then break; fi
 		sleep 1
 	done

@@ -1,27 +1,82 @@
 #!/usr/bin/env bash
-# php-repair <X.Y>
-# Reinstalls PHP X.Y and every Homebrew extension built for it, from the current bottles, when extensions fail to
-# load ("Unable to initialize module": the module API differs). The shivammathur taps rebuild pre-release PHP (8.6)
-# without a version bump, so upgrading only an extension, or only PHP, leaves the two built against different APIs.
-# Restarts that version's php-fpm afterwards when it was running. bin/stack-upgrade runs this after every upgrade.
+# php-repair <X.Y> [--dry-run]
+# Makes PHP X.Y serve its sites again. Three things break it:
+#  - It is not installed although its sites still point at it. Homebrew's `php` formula carries the newest PHP and moves
+#    on (8.5 -> 8.6 on 4 Dec 2026): the sites isolated on 8.5 lost their PHP and answered 502. The older version is now
+#    the versioned formula php@X.Y (keg-only, never linked); this installs it, and then also gives the version `php`
+#    moved to its Valet pool.
+#  - Its php-fpm.d has no Valet pool (valet-fpm.conf), so the [valet] section from our zz-devstack.conf names no user
+#    and php-fpm will not start as root (lib.sh fpm_ensure_valet_pool writes it from Valet's stub).
+#  - Extensions fail to load ("Unable to initialize module": the module API differs). The shivammathur taps rebuild
+#    pre-release PHP (8.6) without a version bump, so upgrading only an extension, or only PHP, leaves the two built
+#    against different APIs. This reinstalls that PHP and every Homebrew extension built for it, from current bottles.
+# Afterwards each touched version's php-fpm is restarted when it was running or failing, and started when sites use it.
+# bin/stack-upgrade runs this after every PHP upgrade; doctor --fix runs it for the findings above.
+# --dry-run (or DRY=1) changes nothing and logs what it would do.
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
-V="${1:-}"
-[[ "$V" =~ ^[0-9]+\.[0-9]+$ ]] || die "usage: php-repair X.Y"
+V=""
+for arg in "$@"; do case "$arg" in --dry-run) DRY=1 ;; -*) die "usage: php-repair X.Y [--dry-run]" ;; *) V="$arg" ;; esac; done
+[[ "$V" =~ ^[0-9]+\.[0-9]+$ ]] || die "usage: php-repair X.Y [--dry-run]"
+brew_q() { HOMEBREW_NO_AUTO_UPDATE=1 "$BREW_PREFIX/bin/brew" "$@" < /dev/null; }
+in_use() { php_versions_in_use | /usr/bin/grep -qx -- "$1"; }
+
+touched="$V"; changed=""   # versions to look after at the end; versions whose php-fpm must re-read its pools
 bin="$(php_bin "php@$V")"
-[ -x "$bin" ] || die "php@$V is not installed"
-broken="$(php_broken_ext "$bin" | paste -sd' ' -)"
-if [ -z "$broken" ]; then log "php@$V: every extension loads"; exit 0; fi
-
-formula="$(php_formula "php@$V")"   # the newest PHP is Homebrew's `php`
-exts=(); while IFS= read -r f; do exts+=("$f"); done < <("$BREW_PREFIX/bin/brew" list --formula --full-name | grep -E "/[^/]+@$V\$" | grep -v "/php@$V\$" || true)
-log "php@$V: $broken fail to load; reinstalling $formula ${exts[*]+${exts[*]}}"
-HOMEBREW_NO_AUTO_UPDATE=1 "$BREW_PREFIX/bin/brew" reinstall "$formula" ${exts[@]+"${exts[@]}"} < /dev/null > /dev/null 2> >(grep -E '^Error' >&2) || true
-fpm_disable_www_pools > /dev/null   # the reinstall puts back Homebrew's [www] pool on port 9000 (see lib.sh)
-
-broken="$(php_broken_ext "$bin" | paste -sd' ' -)"
-[ -z "$broken" ] || die "php@$V: $broken still fail to load; see brew info $formula"
-log "php@$V: every extension loads again"
-if [ "started" = "$("$REPO_DIR/bin/service" "php@$V" status --json | jq -r .status)" ]; then
-	"$REPO_DIR/bin/service" "php@$V" restart > /dev/null && log "restarted php@$V"
+if [ ! -x "$bin" ]; then
+	{ [ -d "$BREW_PREFIX/etc/php/$V" ] || in_use "$V"; } || die "php@$V is not installed and no site uses it (brew install php@$V)"
+	newest="$(php_newest_version)"
+	log "php@$V is not installed$([ -n "$newest" ] && [ "$newest" != "$V" ] && echo " (Homebrew's php formula is PHP $newest now)"); installing php@$V"
+	if [ "1" = "$DRY" ]; then log "DRY: brew install --formula php@$V"
+	else
+		brew_q install --formula "php@$V" > /dev/null 2> >(grep -E '^Error' >&2) || die "brew install php@$V failed; see brew info php@$V"
+		bin="$(php_bin "php@$V")"; [ -x "$bin" ] || die "php@$V installed but $bin is missing"
+		log "installed php@$V ($("$bin" -r 'echo PHP_VERSION;' 2> /dev/null || echo '?'))"
+	fi
+	changed="$changed $V"
+	# The version `php` moved to has no Valet pool either: Valet only writes one on `valet use` or `valet isolate`.
+	[ -n "$newest" ] && [ "$newest" != "$V" ] && touched="$touched $newest"
 fi
+
+for p in $touched; do
+	[ -z "$(fpm_ensure_valet_pool "$p")" ] || { [ "1" = "$DRY" ] || log "PHP $p: wrote Valet's pool (php-fpm.d/valet-fpm.conf, socket valet${p/./}.sock)"; changed="$changed $p"; }
+done
+if [ "1" != "$DRY" ]; then
+	fixed="$(fpm_disable_www_pools)"   # an install or reinstall puts back Homebrew's [www] pool on port 9000 (see lib.sh)
+	[ -z "$fixed" ] || log "disabled Homebrew's www pool (port 9000) for PHP $(paste -sd' ' - <<<"$fixed")"
+fi
+
+if [ -x "$bin" ]; then
+	broken="$(php_broken_ext "$bin" | paste -sd' ' -)"
+	if [ -n "$broken" ]; then
+		formula="$(php_formula "php@$V")"
+		exts=(); while IFS= read -r f; do exts+=("$f"); done < <(brew_q list --formula --full-name | grep -E "/[^/]+@$V\$" | grep -v "/php@$V\$" || true)
+		log "php@$V: $broken fail to load; reinstalling $formula ${exts[*]+${exts[*]}}"
+		if [ "1" = "$DRY" ]; then log "DRY: brew reinstall $formula ${exts[*]+${exts[*]}}"
+		else
+			brew_q reinstall "$formula" ${exts[@]+"${exts[@]}"} > /dev/null 2> >(grep -E '^Error' >&2) || true
+			fpm_disable_www_pools > /dev/null
+			broken="$(php_broken_ext "$bin" | paste -sd' ' -)"
+			[ -z "$broken" ] || die "php@$V: $broken still fail to load; see brew info $formula"
+			log "php@$V: every extension loads again"
+		fi
+		changed="$changed $V"
+	else
+		log "php@$V: every extension loads"
+	fi
+fi
+
+# Restart what runs (or keeps failing: launchd retries a php-fpm that dies at start) and re-reads changed pools; start
+# a version its sites need.
+for p in $touched; do
+	st="$("$REPO_DIR/bin/service" "php@$p" status --json 2> /dev/null | jq -r .status 2> /dev/null || echo unknown)"
+	case " $changed " in (*" $p "*) ch=1 ;; (*) ch=0 ;; esac
+	case "$st" in
+		started) [ "1" = "$ch" ] || continue; op=restart ;;
+		none|unknown|"") in_use "$p" || continue; op=start ;;
+		*) op=restart ;;   # error, stopped, scheduled: loaded but not serving
+	esac
+	if [ "1" = "$DRY" ]; then log "DRY: devstack service php@$p $op (was $st)"; continue; fi
+	"$REPO_DIR/bin/service" "php@$p" "$op" > /dev/null || die "php@$p did not $op (devstack logs php-fpm)"
+	log "${op}ed php@$p"
+done
