@@ -3,6 +3,7 @@
 #                         MYSQL_DATADIR, SCRATCH_ROOT, MYSQLD_BIN and BREW_PREFIX
 #   scratch_mysql_stop  : shut it down and delete everything (also run it from `trap … EXIT`)
 #   scratch_sql <sql>   : run SQL as root, tab-separated without headers
+# SCRATCH_MYSQLD_ARGS adds server options to the start (not to --initialize).
 # The socket lives under $HOME because macOS caps socket paths at 104 characters; the port is 33999.
 
 SCRATCH_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,7 +18,9 @@ scratch_mysql_start() {
 	rm -f "$MYSQL_SOCK"
 	"$MYSQLD_BIN" --initialize-insecure --datadir="$MYSQL_DATADIR" --log-error="$SCRATCH_ROOT/init.log" \
 		|| { echo "scratch mysqld: initialise failed" >&2; tail -5 "$SCRATCH_ROOT/init.log" >&2; return 1; }
-	"$MYSQLD_BIN" --datadir="$MYSQL_DATADIR" --log-error="$SCRATCH_ROOT/err.log" < /dev/null > /dev/null 2>&1 &
+	# SCRATCH_MYSQLD_ARGS: extra server options for one test (e.g. --performance-schema=OFF, as mysql/zz-devstack.cnf).
+	# shellcheck disable=SC2086
+	"$MYSQLD_BIN" --datadir="$MYSQL_DATADIR" --log-error="$SCRATCH_ROOT/err.log" ${SCRATCH_MYSQLD_ARGS:-} < /dev/null > /dev/null 2>&1 &
 	local i
 	for i in $(seq 1 60); do
 		"$BREW_PREFIX/opt/mysql@8.4/bin/mysqladmin" --no-defaults -uroot -S "$MYSQL_SOCK" ping > /dev/null 2>&1 && return 0

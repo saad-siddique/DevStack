@@ -49,7 +49,8 @@ kind() {
 # service_for <short formula> : which stack service must restart after this upgrade (empty = none).
 service_for() {
 	case "$1" in
-		php|php@*) echo "$1" ;;
+		php) v="$(php_newest_version)"; [ -z "$v" ] || echo "php@$v" ;;   # bin/service knows versions, not `php`
+		php@*) echo "$1" ;;
 		xdebug@*|redis@*|imagick@*|memcached@*) echo "php@${1#*@}" ;;   # PHP extensions -> that version's php-fpm
 		mysql@8.4|redis|memcached|mailpit|nginx|dnsmasq) echo "$1" ;;
 		*) echo "" ;;
@@ -101,6 +102,17 @@ if [ "check" != "$MODE" ]; then
 		fixed="$(fpm_disable_www_pools)"; [ -z "$fixed" ] || log "disabled Homebrew's www pool (port 9000) for PHP $(paste -sd' ' - <<<"$fixed")"
 		"$BREW_PREFIX/bin/brew" link --force --overwrite "$DEFAULT_PHP" > /dev/null 2>&1 || true
 		for d in "$BREW_PREFIX"/etc/php/*/conf.d; do sed "s#__BREW_PREFIX__#$BREW_PREFIX#g" "$REPO_DIR/php/zz-uo-dev.ini" | cmp -s - "$d/zz-uo-dev.ini" || sed "s#__BREW_PREFIX__#$BREW_PREFIX#g" "$REPO_DIR/php/zz-uo-dev.ini" > "$d/zz-uo-dev.ini"; done
+		# A `php` formula jump (8.5 -> 8.6) brings a version with no Valet pool and takes the old one away from its sites:
+		# php-repair installs the old one as php@X.Y and writes the pools (the new version's restart follows below).
+		for d in "$BREW_PREFIX"/etc/php/*/php-fpm.d; do
+			v="$(basename "$(dirname "$d")")"; [ -z "$(fpm_ensure_valet_pool "$v")" ] || { log "PHP $v: wrote Valet's pool (valet-fpm.conf)"; restart+=("php@$v"); }
+		done
+		for v in $(php_versions_in_use); do
+			[ -x "$(php_bin "php@$v")" ] && continue
+			log "PHP $v lost its formula while sites use it; php-repair $v installs php@$v"
+			"$REPO_DIR/bin/php-repair" "$v" \
+				|| failed="$(jq -c --arg n "php@$v" --arg e "PHP $v is not installed but sites use it: devstack php-repair $v" '. + [{name:$n,error:$e}]' <<<"$failed")"
+		done
 	fi
 	# A PHP or extension bottle built against another module API leaves extensions that fail to load (pre-release
 	# PHP 8.6 does this); php-repair reinstalls that PHP and its extensions together.
@@ -112,8 +124,8 @@ if [ "check" != "$MODE" ]; then
 	restarted='[]'
 	for svc in $(printf '%s\n' "${restart[@]+"${restart[@]}"}" | sort -u); do
 		[ -n "$svc" ] || continue
-		# php@8.5 is Homebrew's `php` formula; bin/service maps the name, brew services knows it as "php".
-		formula="$svc"; case "$svc" in php@*) [ -d "$BREW_PREFIX/opt/$svc" ] || formula="php" ;; esac
+		# The newest php@X.Y is Homebrew's `php` formula; bin/service maps the name, brew services knows it as "php".
+		formula="$svc"; case "$svc" in php@*) formula="$(php_formula "$svc")" ;; esac
 		if is_running "$formula"; then
 			if "$REPO_DIR/bin/service" "$svc" restart > /dev/null 2>&1; then restarted="$(jq -c --arg s "$svc" '. + [$s]' <<<"$restarted")"; log "restarted $svc"
 			else failed="$(jq -c --arg n "$svc" --arg e "restart failed" '. + [{name:$n,error:$e}]' <<<"$failed")"; log "warning: could not restart $svc"; fi

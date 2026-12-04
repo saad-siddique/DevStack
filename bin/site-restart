@@ -5,7 +5,7 @@
 # the workers serving it right now: a PHP worker's working directory is the folder of the script it is running and
 # goes back to php-fpm's own folder when the request ends. So the workers whose working directory is inside the
 # site are the ones stuck on it (a hung request, a runaway loop, a deadlocked call). Those are killed, and the pool's
-# master respawns them within a second; every other site keeps its workers and its requests.
+# master forks fresh ones for the next requests (pm = ondemand); every other site keeps its workers and its requests.
 # --cache also flushes the site's object cache (WP-CLI under the site's PHP).
 # What this is not: it does not apply a changed PHP setting or extension (that needs the whole version's php-fpm:
 # `devstack service php@X.Y restart`), and opcache needs nothing (it revalidates on every request).
@@ -86,7 +86,7 @@ if [ "1" = "$JSON" ]; then
 		'{site:$site, php:$php, killed:$killed, cache:$cache, ok:$ok}'
 else
 	if [ "0" = "$count" ]; then echo "$NAME: no PHP request was running for it; nothing to reset"
-	else echo "$NAME: reset $count PHP worker$([ "1" = "$count" ] || echo s) ($PHPV); the pool respawns them"; fi
+	else echo "$NAME: reset $count PHP worker$([ "1" = "$count" ] || echo s) ($PHPV); the next request gets a fresh one"; fi
 	[ "skipped" = "$cache" ] || echo "$NAME: object cache $cache"
 fi
 [ "true" = "$ok" ]

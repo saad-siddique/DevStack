@@ -175,7 +175,7 @@ scan_json() {
 	owned="$(owned_dbs)" || return 1
 	unres="$(unresolved_sites)" || return 1
 	schemas="$(mysql_new -N -e "$(sql_schemas)")" || return 1
-	conn="$(mysql_new -N -e "SELECT DISTINCT DB FROM performance_schema.processlist WHERE DB IS NOT NULL")" || return 1
+	conn="$(mysql_new -N -e "SELECT DISTINCT DB FROM $(mysql_processlist) WHERE DB IS NOT NULL")" || return 1
 	catalog="$(mysql_new -N -e "SELECT TOTAL_EXTENTS * EXTENT_SIZE, FREE_EXTENTS * EXTENT_SIZE FROM information_schema.FILES WHERE FILE_NAME LIKE '%mysql.ibd' LIMIT 1")" || return 1
 	files="$(files_facts "$datadir")" || return 1
 	disk="$(df -k "$HOME" | awk 'NR == 2 { print $4 * 1024 }')" || return 1
